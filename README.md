@@ -57,4 +57,4 @@ uvicorn server:app --host 0.0.0.0 --port 8000
 * **Remote cursor not visible:** make sure you are running the latest `clouddesk_host.py` on Windows with **Python 3.12** (cursor rendering uses `ctypes` `GetCursorInfo` + `DrawIconEx`).
 
 ## License
-**Proprietary — All Rights Reserved.** Only **Konrad Durau (CodyTheLilDev)** and authorized members of the **CloudDesk Team** are permitted to use, modify, or distribute this software. See the [`LICENSE`](LICENSE) file for full details.
+**Proprietary — All Rights Reserved.** Only **KodiGaming (CodyTheLilDev)** and authorized members are permitted to use, modify, or distribute this software. See the [`LICENSE`](LICENSE) file for full details.
