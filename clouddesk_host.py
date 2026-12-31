@@ -12,11 +12,14 @@ from tkinter import messagebox
 # === CONFIG (overridden by clouddesk_config.json) ===
 RELAY_WS_URL = os.environ.get("CLOUDDESK_WS", "wss://clouddesk-lbdv.onrender.com/ws/host")
 CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "clouddesk_config.json")
-DEFAULT_HOST_ID = os.environ.get("CLOUDDESK_ID", "big")
+DEFAULT_HOST_ID = os.environ.get("CLOUDDESK_ID", "1")
 DEFAULT_HOST_NAME = os.environ.get("CLOUDDESK_NAME", platform.node() or "DefaultName")
 DEFAULT_FPS = 15
 SCALE = 1
-STUN_SERVER = "stun:stun.l.google.com:19302"
+STUN_SERVER = os.environ.get("STUN_SERVER", "stun:stun.l.google.com:19302")
+TURN_URL = os.environ.get("TURN_URL", "turn:free.expressturn.com:3478")
+TURN_USER = os.environ.get("TURN_USER", "000000002114159317")
+TURN_PASS = os.environ.get("TURN_PASS", "MF4SPt7PRtp3VGFJimsYLppmqyc=")
 # ======================================================
 
 
@@ -178,6 +181,162 @@ except Exception:
     INPUT_OK = False
 
 
+# === Windows cursor drawing via ctypes ===
+if sys.platform == "win32":
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    gdi32 = ctypes.windll.gdi32
+
+    CURSOR_SHOWING = 0x00000001
+    DI_NORMAL = 0x0003
+    BI_RGB = 0
+    DIB_RGB_COLORS = 0
+
+    class POINT(ctypes.Structure):
+        _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+    class CURSORINFO(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("flags", wintypes.DWORD),
+            ("hCursor", wintypes.HANDLE),
+            ("ptScreenPos", POINT),
+        ]
+
+    class ICONINFO(ctypes.Structure):
+        _fields_ = [
+            ("fIcon", wintypes.BOOL),
+            ("xHotspot", wintypes.DWORD),
+            ("yHotspot", wintypes.DWORD),
+            ("hbmMask", wintypes.HBITMAP),
+            ("hbmColor", wintypes.HBITMAP),
+        ]
+
+    class BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [
+            ("biSize", wintypes.DWORD),
+            ("biWidth", wintypes.LONG),
+            ("biHeight", wintypes.LONG),
+            ("biPlanes", wintypes.WORD),
+            ("biBitCount", wintypes.WORD),
+            ("biCompression", wintypes.DWORD),
+            ("biSizeImage", wintypes.DWORD),
+            ("biXPelsPerMeter", wintypes.LONG),
+            ("biYPelsPerMeter", wintypes.LONG),
+            ("biClrUsed", wintypes.DWORD),
+            ("biClrImportant", wintypes.DWORD),
+        ]
+
+    class BITMAPINFO(ctypes.Structure):
+        _fields_ = [("bmiHeader", BITMAPINFOHEADER), ("bmiColors", wintypes.DWORD * 3)]
+
+    def draw_win_cursor(bgra, mon_left, mon_top):
+        try:
+            ci = CURSORINFO()
+            ci.cbSize = ctypes.sizeof(CURSORINFO)
+            if not user32.GetCursorInfo(ctypes.byref(ci)):
+                return bgra
+            if not (ci.flags & CURSOR_SHOWING) or not ci.hCursor:
+                return bgra
+
+            ii = ICONINFO()
+            if not user32.GetIconInfo(ci.hCursor, ctypes.byref(ii)):
+                return bgra
+
+            try:
+                hx, hy = int(ii.xHotspot), int(ii.yHotspot)
+            finally:
+                if ii.hbmColor:
+                    gdi32.DeleteObject(ii.hbmColor)
+                if ii.hbmMask:
+                    gdi32.DeleteObject(ii.hbmMask)
+
+            h_frame, w_frame = bgra.shape[:2]
+            cx = int(ci.ptScreenPos.x) - mon_left - hx
+            cy = int(ci.ptScreenPos.y) - mon_top - hy
+
+            if cx >= w_frame or cy >= h_frame or cx + 32 <= 0 or cy + 32 <= 0:
+                return bgra
+
+            size = 32
+            hdc_screen = user32.GetDC(0)
+            hdc_mem = gdi32.CreateCompatibleDC(hdc_screen)
+
+            bmi = BITMAPINFO()
+            bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+            bmi.bmiHeader.biWidth = size
+            bmi.bmiHeader.biHeight = -size
+            bmi.bmiHeader.biPlanes = 1
+            bmi.bmiHeader.biBitCount = 32
+            bmi.bmiHeader.biCompression = BI_RGB
+
+            bits = ctypes.c_void_p()
+            hbm = gdi32.CreateDIBSection(hdc_mem, ctypes.byref(bmi), DIB_RGB_COLORS, ctypes.byref(bits), None, 0)
+            if not hbm or not bits:
+                gdi32.DeleteDC(hdc_mem)
+                user32.ReleaseDC(0, hdc_screen)
+                return bgra
+
+            old_bm = gdi32.SelectObject(hdc_mem, hbm)
+            try:
+                ctypes.memset(bits, 0, size * size * 4)
+                user32.DrawIconEx(hdc_mem, 0, 0, ci.hCursor, size, size, 0, 0, DI_NORMAL)
+                buf = (ctypes.c_ubyte * (size * size * 4)).from_address(bits.value)
+                cur_img = np.frombuffer(buf, dtype=np.uint8).reshape((size, size, 4))
+            finally:
+                gdi32.SelectObject(hdc_mem, old_bm)
+                gdi32.DeleteObject(hbm)
+                gdi32.DeleteDC(hdc_mem)
+                user32.ReleaseDC(0, hdc_screen)
+
+            x1 = max(0, cx)
+            y1 = max(0, cy)
+            x2 = min(w_frame, cx + size)
+            y2 = min(h_frame, cy + size)
+            sx1 = x1 - cx
+            sy1 = y1 - cy
+            sx2 = sx1 + (x2 - x1)
+            sy2 = sy1 + (y2 - y1)
+
+            if x2 <= x1 or y2 <= y1:
+                return bgra
+
+            patch = cur_img[sy1:sy2, sx1:sx2]
+            alpha = patch[:, :, 3:4].astype(np.float32) / 255.0
+
+            if alpha.max() == 0.0:
+                mask = (patch[:, :, :3].max(axis=2, keepdims=True) > 0).astype(np.float32)
+                if mask.max() == 0.0:
+                    return bgra
+                alpha = mask
+
+            out = bgra.copy() if not bgra.flags.writeable else bgra
+            dst = out[y1:y2, x1:x2, :3].astype(np.float32)
+            src = patch[:, :, :3].astype(np.float32)
+            out[y1:y2, x1:x2, :3] = (src * alpha + dst * (1.0 - alpha)).astype(np.uint8)
+            return out
+        except Exception:
+            return bgra
+else:
+    def draw_win_cursor(bgra, mon_left, mon_top):
+        return bgra
+
+
+def get_ice_servers():
+    servers = [RTCIceServer(urls=[STUN_SERVER])]
+    if TURN_URL:
+        servers.append(
+            RTCIceServer(
+                urls=[TURN_URL],
+                username=TURN_USER or None,
+                credential=TURN_PASS or None,
+            )
+        )
+    return servers
+
+
 def show_toast(title, message, duration_ms=4000, accent="#22c55e"):
     if sys.platform == "darwin":
         print(f"[{title}] {message}")
@@ -259,7 +418,8 @@ def map_key(k):
         "Enter": Key.enter, "Backspace": Key.backspace, "Tab": Key.tab,
         "Escape": Key.esc, " ": Key.space, "Spacebar": Key.space,
         "ArrowUp": Key.up, "ArrowDown": Key.down, "ArrowLeft": Key.left,
-        "ArrowRight": Key.right, "Shift": Key.shift, "Control": Key.ctrl, "Alt": Key.alt,
+        "ArrowRight": Key.right, "Shift": Key.shift, "Control": Key.ctrl,
+        "Alt": Key.alt, "Meta": Key.cmd, "OS": Key.cmd,
     }
     return sp[k] if k in sp else (k if len(k) == 1 else None)
 
@@ -269,7 +429,27 @@ def apply_input(ev, mon):
         return
     kind = ev.get("kind")
     w, h, left, top = mon["width"], mon["height"], mon["left"], mon["top"]
-    if kind in ("move", "down", "up"):
+    if kind == "move_rel":
+        dx = int(ev.get("dx", 0))
+        dy = int(ev.get("dy", 0))
+        if dx or dy:
+            try:
+                MOUSE.move(dx, dy)
+            except Exception:
+                pass
+    elif kind == "down_rel":
+        btn = Button.right if ev.get("button") == "right" else Button.left
+        try:
+            MOUSE.press(btn)
+        except Exception:
+            pass
+    elif kind == "up_rel":
+        btn = Button.right if ev.get("button") == "right" else Button.left
+        try:
+            MOUSE.release(btn)
+        except Exception:
+            pass
+    elif kind in ("move", "down", "up"):
         x = left + max(0.0, min(1.0, float(ev.get("x", 0.0)))) * w
         y = top + max(0.0, min(1.0, float(ev.get("y", 0.0)))) * h
         MOUSE.position = (x, y)
@@ -315,6 +495,27 @@ def apply_input(ev, mon):
                     KEYB.release(Key.delete)
         except Exception:
             pass
+    elif kind == "cse":
+        try:
+            with KEYB.pressed(Key.ctrl):
+                with KEYB.pressed(Key.shift):
+                    KEYB.press(Key.esc)
+                    KEYB.release(Key.esc)
+        except Exception:
+            pass
+    elif kind == "win_l":
+        if sys.platform == "win32":
+            try:
+                ctypes.windll.user32.LockWorkStation()
+            except Exception:
+                pass
+        else:
+            try:
+                with KEYB.pressed(Key.cmd):
+                    KEYB.press("l")
+                    KEYB.release("l")
+            except Exception:
+                pass
 
 
 class ScreenTrack(VideoStreamTrack):
@@ -335,6 +536,7 @@ class ScreenTrack(VideoStreamTrack):
         pts, time_base = await self.next_timestamp()
         raw = await asyncio.to_thread(self.sct.grab, self.mon)
         arr = np.frombuffer(raw.bgra, dtype=np.uint8).reshape((raw.height, raw.width, 4))
+        arr = draw_win_cursor(arr, self.mon["left"], self.mon["top"])
         if SCALE > 1:
             if isinstance(SCALE, int) or float(SCALE).is_integer():
                 st = int(SCALE)
@@ -385,7 +587,7 @@ async def run_agent(cfg):
                                 await pcs[vid].close()
                             except Exception:
                                 pass
-                        pc = RTCPeerConnection(RTCConfiguration(iceServers=[RTCIceServer(urls=[STUN_SERVER])]))
+                        pc = RTCPeerConnection(RTCConfiguration(iceServers=get_ice_servers()))
                         pcs[vid] = pc
                         track = ScreenTrack(fps)
                         pc.addTrack(track)
